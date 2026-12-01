@@ -221,162 +221,233 @@ def make_pdf(result):
     return b.getvalue()
 
 def auth_ui():
-    st.markdown('<div class="hero"><div class="kicker">Audio authenticity screening platform</div><h1>🛡️ VoiceGuard AI</h1><p>AI voice-clone and deepfake audio screening workspace.</p></div>',unsafe_allow_html=True)
-    st.info("🔒 Email OTP verification is required for every login. New accounts must verify their email before accessing VoiceGuard.")
-    tabs=st.tabs(["Login","Create account","Forgot password"])
-    with tabs[0]:
-        with st.form("login_form"):
-            email=st.text_input("Gmail / Email").strip().lower()
-            password=st.text_input("Password",type="password")
-            submit=st.form_submit_button("Login",use_container_width=True)
-        if submit:
-            with db() as c: user=c.execute("SELECT * FROM users WHERE email=?",(email,)).fetchone()
-            if not user or not verify_password(password,user["password_hash"]):
-                log_event(None,email,"LOGIN_FAILED"); st.error("Invalid email or password.")
-            elif user["is_blocked"]:
-                log_event(user["id"],email,"BLOCKED_LOGIN_ATTEMPT"); st.error("This account is blocked. Contact the administrator.")
-            elif not user["verified"]:
-                st.session_state.pending_email=email; st.session_state.pending_purpose="verify"
-                st.warning("Email not verified. Request a verification code in Create account.")
-            else:
-                ok,msg=issue_otp(email,"login")
-                if ok: st.session_state.login_otp_email=email; st.success("Login OTP sent to your email.")
-                else: st.error(msg)
-        if st.session_state.get("login_otp_email"):
-            st.markdown("**Two-step verification**")
-            st.caption(f"Login OTP sent to {st.session_state.login_otp_email}. Check Inbox, Spam and Promotions.")
-            otp=st.text_input("6-digit email code",key="login_otp")
-            login_col,resend_login_col=st.columns(2)
-            with login_col:
-                verify_login=st.button("Verify and login",use_container_width=True)
-            with resend_login_col:
-                resend_login=st.button("Resend login OTP",use_container_width=True)
-            if verify_login:
-                email=st.session_state.login_otp_email
-                if verify_otp(email,"login",otp):
-                    with db() as c: user=c.execute("SELECT * FROM users WHERE email=?",(email,)).fetchone()
-                    if not user or user["is_blocked"]:
-                        st.error("This account is blocked or unavailable.")
-                    else:
-                        st.session_state.user_id=user["id"]
-                        with db() as c: c.execute("UPDATE users SET last_login=? WHERE id=?",(now(),user["id"]))
-                        log_event(user["id"],email,"LOGIN_SUCCESS_OTP")
-                        del st.session_state.login_otp_email
-                        st.rerun()
-                else:
-                    st.error("OTP is invalid, expired, or has reached the 5-attempt limit. Request a new OTP.")
-            if resend_login:
-                ok,msg=issue_otp(st.session_state.login_otp_email,"login")
-                if ok: st.success("A new login OTP has been sent.")
-                else: st.error(msg)
-    with tabs[1]:
-        with st.form("signup_form"):
-            name=st.text_input("Full name"); email=st.text_input("Email address").strip().lower()
-            phone=st.text_input("Contact number (optional)")
-            pw=st.text_input("Password",type="password"); confirm=st.text_input("Confirm password",type="password")
-            create=st.form_submit_button("Create account & send OTP",use_container_width=True)
-        if create:
-            if not name.strip() or "@" not in email: st.error("Enter a valid name and email.")
-            elif len(pw)<10 or not any(x.isdigit() for x in pw) or not any(x.isalpha() for x in pw): st.error("Use at least 10 characters with letters and numbers.")
-            elif pw!=confirm: st.error("Passwords do not match.")
-            else:
-                with db() as c:
-                    existing=c.execute("SELECT id,verified,is_blocked FROM users WHERE email=?",(email,)).fetchone()
+    """Instagram-inspired, responsive authentication screen for VoiceGuard AI."""
+    st.markdown("""
+    <style>
+    /* Authentication screen */
+    .block-container:has(.vg-auth-shell){max-width:1120px!important;padding-top:2.2rem!important}
+    .vg-auth-shell{display:grid;grid-template-columns:1.05fr .95fr;gap:26px;align-items:stretch;margin:12px auto 22px}
+    .vg-auth-brand{min-height:590px;border:1px solid rgba(76,220,232,.22);border-radius:28px;
+      padding:42px 38px;position:relative;overflow:hidden;
+      background:radial-gradient(circle at 15% 15%,rgba(34,211,238,.22),transparent 34%),
+      radial-gradient(circle at 90% 85%,rgba(99,102,241,.25),transparent 38%),
+      linear-gradient(145deg,#102a43,#091426 70%);display:flex;flex-direction:column;justify-content:space-between}
+    .vg-brand-logo{font-family:'Space Grotesk',sans-serif;font-size:1.08rem;font-weight:700;letter-spacing:.4px;color:#eafaff}
+    .vg-brand-logo span{display:inline-flex;width:40px;height:40px;border-radius:13px;align-items:center;justify-content:center;
+      background:linear-gradient(135deg,#08a6b5,#5267e8);margin-right:10px;font-size:1.25rem}
+    .vg-brand-title{font-family:'Space Grotesk',sans-serif;font-size:2.65rem;line-height:1.12;font-weight:700;color:#f6fbff;margin:50px 0 14px}
+    .vg-brand-title em{font-style:normal;color:#50dce7}
+    .vg-brand-copy{color:#b8cadd;font-size:1.02rem;line-height:1.7;max-width:430px}
+    .vg-feature{display:flex;gap:12px;align-items:center;color:#d7e8f5;margin:15px 0;font-size:.94rem}
+    .vg-feature b{width:34px;height:34px;border-radius:11px;display:inline-flex;align-items:center;justify-content:center;
+      background:rgba(65,211,226,.12);border:1px solid rgba(65,211,226,.22)}
+    .vg-brand-foot{color:#829bb2;font-size:.78rem;letter-spacing:.4px;margin-top:28px}
+    .vg-auth-card{border:1px solid rgba(124,167,198,.23);border-radius:28px;padding:30px 30px 22px;
+      background:linear-gradient(155deg,rgba(17,34,55,.97),rgba(10,20,36,.98));
+      box-shadow:0 22px 65px rgba(0,0,0,.28);min-height:590px}
+    .vg-card-heading{text-align:center;margin:3px 0 6px;color:#f3f8ff;font-family:'Space Grotesk',sans-serif;font-size:1.65rem;font-weight:700}
+    .vg-card-sub{text-align:center;color:#9fb5c9;font-size:.9rem;margin-bottom:20px}
+    .vg-auth-card [data-testid="stTabs"] button{font-weight:700}
+    .vg-auth-card [data-testid="stTextInput"] label{color:#dce9f5;font-weight:600}
+    .vg-auth-card [data-testid="stTextInput"] input{background:#0b192b!important;border:1px solid #2a435e!important;border-radius:11px!important;color:#f4f8ff!important;min-height:45px}
+    .vg-auth-card [data-testid="stTextInput"] input:focus{border-color:#35c9d5!important;box-shadow:0 0 0 1px #35c9d5!important}
+    .vg-auth-card div.stButton>button,.vg-auth-card div.stFormSubmitButton>button{
+      min-height:45px;border-radius:11px;background:linear-gradient(100deg,#0797a8,#4268df);
+      color:white;border:0;font-weight:700;transition:filter .2s,transform .2s}
+    .vg-auth-card div.stButton>button:hover,.vg-auth-card div.stFormSubmitButton>button:hover{filter:brightness(1.12);transform:translateY(-1px)}
+    .vg-auth-note{text-align:center;color:#8fa8bf;font-size:.78rem;margin-top:16px}
+    @media(max-width:800px){.vg-auth-shell{grid-template-columns:1fr}.vg-auth-brand{min-height:310px;padding:28px}.vg-brand-title{font-size:2rem;margin:28px 0 10px}.vg-auth-card{min-height:0;padding:24px 18px}.block-container:has(.vg-auth-shell){padding-top:1rem!important}}
+    </style>
+    """, unsafe_allow_html=True)
 
-                if existing and existing["verified"]:
-                    st.error("This email is already registered. Please log in or use Forgot password.")
-                elif existing and existing["is_blocked"]:
-                    st.error("This account is blocked. Please contact the administrator.")
-                elif not all(os.getenv(k) for k in ["SMTP_HOST","SMTP_USERNAME","SMTP_PASSWORD"]):
+    left, right = st.columns([1.05, .95], gap="large")
+    with left:
+        st.markdown("""
+        <div class="vg-auth-brand">
+          <div>
+            <div class="vg-brand-logo"><span>🛡️</span>VOICEGUARD AI</div>
+            <div class="vg-brand-title">Your voice.<br><em>Your trust.</em><br>Our mission.</div>
+            <div class="vg-brand-copy">A smarter workspace to screen suspicious audio and explore voice authenticity with AI-powered analysis.</div>
+            <div style="margin-top:30px">
+              <div class="vg-feature"><b>🎙️</b> AI voice and deepfake screening</div>
+              <div class="vg-feature"><b>🔐</b> Email verification and secure sign-in</div>
+              <div class="vg-feature"><b>📊</b> Private analysis history and reports</div>
+            </div>
+          </div>
+          <div class="vg-brand-foot">AUDIO AUTHENTICITY SCREENING · SECURE WORKSPACE</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    with right:
+        st.markdown('<div class="vg-auth-card">', unsafe_allow_html=True)
+        st.markdown('<div class="vg-card-heading">Welcome back</div><div class="vg-card-sub">Sign in to continue to your secure workspace</div>', unsafe_allow_html=True)
+        tabs = st.tabs(["Log in", "Create account", "Forgot password"])
+
+        with tabs[0]:
+            with st.form("login_form"):
+                email = st.text_input("Email address", placeholder="you@example.com").strip().lower()
+                password = st.text_input("Password", type="password", placeholder="Enter your password")
+                submit = st.form_submit_button("Log in", use_container_width=True)
+            if submit:
+                with db() as c:
+                    user = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+                if not user or not verify_password(password, user["password_hash"]):
+                    log_event(None, email, "LOGIN_FAILED")
+                    st.error("Email or password is incorrect. Please try again.")
+                elif user["is_blocked"]:
+                    log_event(user["id"], email, "BLOCKED_LOGIN_ATTEMPT")
+                    st.error("This account is blocked. Contact the administrator.")
+                elif not user["verified"]:
+                    st.warning("Please verify your email first. Open Create account to resume verification.")
+                else:
+                    ok, msg = issue_otp(email, "login")
+                    if ok:
+                        st.session_state.login_otp_email = email
+                        st.success("A sign-in code has been sent to your email.")
+                    else:
+                        st.error(msg)
+
+            if st.session_state.get("login_otp_email"):
+                st.markdown("---")
+                st.markdown("**🔐 Verify it’s you**")
+                st.caption(f"Enter the 6-digit code sent to {st.session_state.login_otp_email}. Check Spam or Promotions too.")
+                otp = st.text_input("Email verification code", key="login_otp", max_chars=6, placeholder="000000")
+                verify_col, resend_col = st.columns(2)
+                with verify_col:
+                    verify_login = st.button("Verify & log in", use_container_width=True)
+                with resend_col:
+                    resend_login = st.button("Resend code", use_container_width=True)
+                if verify_login:
+                    email = st.session_state.login_otp_email
+                    if verify_otp(email, "login", otp.strip()):
+                        with db() as c:
+                            user = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+                        if not user or user["is_blocked"]:
+                            st.error("This account is blocked or unavailable.")
+                        else:
+                            st.session_state.user_id = user["id"]
+                            with db() as c:
+                                c.execute("UPDATE users SET last_login=? WHERE id=?", (now(), user["id"]))
+                            log_event(user["id"], email, "LOGIN_SUCCESS_OTP")
+                            del st.session_state.login_otp_email
+                            st.rerun()
+                    else:
+                        st.error("Code is invalid, expired, or has reached the 5-attempt limit. Request a new code.")
+                if resend_login:
+                    ok, msg = issue_otp(st.session_state.login_otp_email, "login")
+                    st.success("A new code has been sent.") if ok else st.error(msg)
+
+        with tabs[1]:
+            st.caption("Create your account with your email address.")
+            with st.form("signup_form"):
+                name = st.text_input("Full name", placeholder="Your name")
+                email = st.text_input("Email address", placeholder="you@example.com").strip().lower()
+                phone = st.text_input("Contact number (optional)", placeholder="Phone number")
+                pw = st.text_input("Create password", type="password", placeholder="At least 10 characters")
+                confirm = st.text_input("Confirm password", type="password", placeholder="Re-enter password")
+                create = st.form_submit_button("Create account", use_container_width=True)
+            if create:
+                if not name.strip() or "@" not in email:
+                    st.error("Enter a valid name and email.")
+                elif len(pw) < 10 or not any(x.isdigit() for x in pw) or not any(x.isalpha() for x in pw):
+                    st.error("Use at least 10 characters with letters and numbers.")
+                elif pw != confirm:
+                    st.error("Passwords do not match.")
+                elif not all(os.getenv(k) for k in ["SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD"]):
                     st.error("Email OTP is not configured. Add SMTP settings in Streamlit Secrets.")
                 else:
-                    if not existing:
-                        # Create an unverified account. If the user closes the page,
-                        # the next signup attempt can resume verification for this email.
-                        with db() as c:
-                            c.execute(
-                                "INSERT INTO users(name,email,phone,password_hash,created_at) VALUES(?,?,?,?,?)",
-                                (name.strip(),email,phone.strip(),hash_password(pw),now())
-                            )
-                    else:
-                        # Resume an abandoned, unverified registration.
-                        with db() as c:
-                            c.execute(
-                                "UPDATE users SET name=?,phone=?,password_hash=? WHERE email=? AND verified=0",
-                                (name.strip(),phone.strip(),hash_password(pw),email)
-                            )
-
-                    ok,msg=issue_otp(email,"signup")
-                    if ok:
-                        st.session_state.signup_otp_email=email
-                        st.success("Verification code sent. Enter the OTP below to finish creating your account.")
-                    else:
-                        st.error(f"Could not send signup OTP: {msg}")
-        if st.session_state.get("signup_otp_email"):
-            st.caption(f"Verification is pending for {st.session_state.signup_otp_email}. Check Inbox, Spam and Promotions.")
-            code=st.text_input("Enter 6-digit email verification OTP",key="signup_otp")
-            verify_col,resend_col=st.columns(2)
-            with verify_col:
-                verify_signup=st.button("Verify email",use_container_width=True)
-            with resend_col:
-                resend_signup=st.button("Resend signup OTP",use_container_width=True)
-            if verify_signup:
-                email=st.session_state.signup_otp_email
-                if verify_otp(email,"signup",code):
-                    with db() as c: c.execute("UPDATE users SET verified=1 WHERE email=?",(email,))
-                    log_event(None,email,"SIGNUP_VERIFIED")
-                    del st.session_state.signup_otp_email
-                    st.success("Email verified. Your account is ready. Please log in.")
-                else:
-                    st.error("OTP is invalid, expired, or has reached the 5-attempt limit. Request a new OTP.")
-            if resend_signup:
-                ok,msg=issue_otp(st.session_state.signup_otp_email,"signup")
-                if ok: st.success("A new signup OTP has been sent.")
-                else: st.error(msg)
-    with tabs[2]:
-        email=st.text_input("Account email",key="reset_email_input").strip().lower()
-        if st.button("Send password reset OTP"):
-            with db() as c:
-                user=c.execute("SELECT id,verified,is_blocked FROM users WHERE email=?",(email,)).fetchone()
-            if not email or "@" not in email:
-                st.error("Please enter a valid account email.")
-            elif not user:
-                st.info("If the account exists, a reset email can be sent.")
-            elif not user["verified"]:
-                st.error("This account's email is not verified. Finish signup verification first.")
-            elif user["is_blocked"]:
-                st.error("This account is blocked. Please contact the administrator.")
-            else:
-                ok,msg=issue_otp(email,"reset")
-                if ok:
-                    st.session_state.reset_email_target=email
-                    st.success("Password reset OTP sent. Check Inbox, Spam and Promotions.")
-                else:
-                    st.error(f"Could not send reset OTP: {msg}")
-        if st.session_state.get("reset_email_target"):
-            st.caption(f"Password reset requested for {st.session_state.reset_email_target}. OTP expires in 10 minutes.")
-            code=st.text_input("Enter 6-digit reset OTP",key="reset_code")
-            newpw=st.text_input("New password (10+ characters, letters and numbers)",type="password",key="new_pw")
-            reset_col,resend_reset_col=st.columns(2)
-            with reset_col:
-                reset_clicked=st.button("Reset password",use_container_width=True)
-            with resend_reset_col:
-                resend_reset=st.button("Resend reset OTP",use_container_width=True)
-            if reset_clicked:
-                if len(newpw)<10 or not any(x.isdigit() for x in newpw) or not any(x.isalpha() for x in newpw):
-                    st.error("Use at least 10 characters with both letters and numbers.")
-                elif verify_otp(st.session_state.reset_email_target,"reset",code):
                     with db() as c:
-                        c.execute("UPDATE users SET password_hash=? WHERE email=?",
-                                  (hash_password(newpw),st.session_state.reset_email_target))
-                    del st.session_state.reset_email_target
-                    st.success("Password updated successfully. Please log in with your new password.")
+                        existing = c.execute("SELECT id,verified,is_blocked FROM users WHERE email=?", (email,)).fetchone()
+                    if existing and existing["verified"]:
+                        st.error("This email is already registered. Please log in or use Forgot password.")
+                    elif existing and existing["is_blocked"]:
+                        st.error("This account is blocked. Please contact the administrator.")
+                    else:
+                        with db() as c:
+                            if not existing:
+                                c.execute("INSERT INTO users(name,email,phone,password_hash,created_at) VALUES(?,?,?,?,?)",
+                                          (name.strip(), email, phone.strip(), hash_password(pw), now()))
+                            else:
+                                c.execute("UPDATE users SET name=?,phone=?,password_hash=? WHERE email=? AND verified=0",
+                                          (name.strip(), phone.strip(), hash_password(pw), email))
+                        ok, msg = issue_otp(email, "signup")
+                        if ok:
+                            st.session_state.signup_otp_email = email
+                            st.success("Verification code sent. Enter it below to activate your account.")
+                        else:
+                            st.error(f"Could not send signup OTP: {msg}")
+
+            if st.session_state.get("signup_otp_email"):
+                st.markdown("---")
+                st.caption(f"Verification pending for {st.session_state.signup_otp_email}.")
+                code = st.text_input("6-digit email code", key="signup_otp", max_chars=6, placeholder="000000")
+                verify_col, resend_col = st.columns(2)
+                with verify_col:
+                    verify_signup = st.button("Verify email", use_container_width=True)
+                with resend_col:
+                    resend_signup = st.button("Resend code", use_container_width=True)
+                if verify_signup:
+                    email = st.session_state.signup_otp_email
+                    if verify_otp(email, "signup", code.strip()):
+                        with db() as c:
+                            c.execute("UPDATE users SET verified=1 WHERE email=?", (email,))
+                        log_event(None, email, "SIGNUP_VERIFIED")
+                        del st.session_state.signup_otp_email
+                        st.success("Email verified. Your account is ready. Please log in.")
+                    else:
+                        st.error("Code is invalid, expired, or has reached the 5-attempt limit.")
+                if resend_signup:
+                    ok, msg = issue_otp(st.session_state.signup_otp_email, "signup")
+                    st.success("A new code has been sent.") if ok else st.error(msg)
+
+        with tabs[2]:
+            st.caption("We’ll email you a one-time code to reset your password.")
+            email = st.text_input("Account email", key="reset_email_input", placeholder="you@example.com").strip().lower()
+            if st.button("Send reset code", use_container_width=True):
+                with db() as c:
+                    user = c.execute("SELECT id,verified,is_blocked FROM users WHERE email=?", (email,)).fetchone()
+                if not email or "@" not in email:
+                    st.error("Please enter a valid account email.")
+                elif not user:
+                    st.info("If the account exists, a reset email can be sent.")
+                elif not user["verified"]:
+                    st.error("Verify your email through Create account first.")
+                elif user["is_blocked"]:
+                    st.error("This account is blocked. Please contact the administrator.")
                 else:
-                    st.error("Reset OTP is invalid, expired, or has reached the 5-attempt limit. Request a new OTP.")
-            if resend_reset:
-                ok,msg=issue_otp(st.session_state.reset_email_target,"reset")
-                if ok: st.success("A new password reset OTP has been sent.")
-                else: st.error(msg)
+                    ok, msg = issue_otp(email, "reset")
+                    if ok:
+                        st.session_state.reset_email_target = email
+                        st.success("Password reset code sent. Check your inbox.")
+                    else:
+                        st.error(msg)
+
+            if st.session_state.get("reset_email_target"):
+                st.caption(f"Reset requested for {st.session_state.reset_email_target}. Code expires in 10 minutes.")
+                code = st.text_input("6-digit reset code", key="reset_code", max_chars=6, placeholder="000000")
+                newpw = st.text_input("New password", type="password", key="new_pw", placeholder="At least 10 characters")
+                reset_col, resend_reset_col = st.columns(2)
+                with reset_col:
+                    reset_clicked = st.button("Update password", use_container_width=True)
+                with resend_reset_col:
+                    resend_reset = st.button("Resend code", use_container_width=True)
+                if reset_clicked:
+                    if len(newpw) < 10 or not any(x.isdigit() for x in newpw) or not any(x.isalpha() for x in newpw):
+                        st.error("Use at least 10 characters with both letters and numbers.")
+                    elif verify_otp(st.session_state.reset_email_target, "reset", code.strip()):
+                        with db() as c:
+                            c.execute("UPDATE users SET password_hash=? WHERE email=?",
+                                      (hash_password(newpw), st.session_state.reset_email_target))
+                        del st.session_state.reset_email_target
+                        st.success("Password updated successfully. Please log in.")
+                    else:
+                        st.error("Reset code is invalid, expired, or has reached the 5-attempt limit.")
+                if resend_reset:
+                    ok, msg = issue_otp(st.session_state.reset_email_target, "reset")
+                    st.success("A new reset code has been sent.") if ok else st.error(msg)
+
+        st.markdown('<div class="vg-auth-note">🔒 Protected with password hashing and email verification</div>', unsafe_allow_html=True)
+        st.markdown('</div>', unsafe_allow_html=True)
 
 def user_app(user):
     with st.sidebar:
