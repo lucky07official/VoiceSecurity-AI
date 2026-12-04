@@ -1,4 +1,4 @@
-import os, io, json, time, hmac, hashlib, secrets, sqlite3, smtplib, mimetypes, uuid, re, urllib.request, urllib.parse, ipaddress
+import os, io, json, time, hmac, hashlib, secrets, sqlite3, smtplib, mimetypes, uuid, re, urllib.request, urllib.parse
 from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -71,6 +71,10 @@ def init_db():
         for col in ("device_type", "device_brand", "os_name", "browser", "city", "region", "country", "location_source"):
             if col not in existing_cols:
                 c.execute(f"ALTER TABLE login_events ADD COLUMN {col} TEXT DEFAULT 'Unavailable'")
+        # GPS fields are stored only after the user explicitly opts in.
+        for col in ("latitude", "longitude", "accuracy_m"):
+            if col not in existing_cols:
+                c.execute(f"ALTER TABLE login_events ADD COLUMN {col} REAL")
         # Admin is provisioned from environment only; no hard-coded default password.
         admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
         admin_password = os.getenv("ADMIN_PASSWORD", "")
@@ -167,97 +171,105 @@ def parse_device(user_agent):
     brand = next((name for name, keys in brands if any(k in low for k in keys)), "Not identifiable from browser")
     return device_type, brand, os_name, browser
 
-def is_public_ip(value):
-    """Return True only for globally routable IP addresses."""
-    try:
-        parsed = ipaddress.ip_address(str(value).strip())
-        return parsed.is_global
-    except Exception:
-        return False
-
-
-def get_client_ip(headers):
-    """
-    Read client IP from common reverse-proxy headers.
-    Private/internal proxy addresses are deliberately rejected: they cannot
-    provide a reliable city-level geolocation.
-    """
-    header_map = {str(k).lower(): str(v) for k, v in headers.items()}
-    candidates = []
-
-    # Prefer headers that explicitly identify the originating client.
-    for key in ("cf-connecting-ip", "true-client-ip", "x-real-ip"):
-        value = header_map.get(key, "").strip()
-        if value:
-            candidates.append(value)
-
-    # X-Forwarded-For is normally: client, proxy1, proxy2.
-    forwarded = header_map.get("x-forwarded-for", "")
-    if forwarded:
-        candidates.extend(part.strip() for part in forwarded.split(","))
-
-    # Some hosting proxies expose this alternate header.
-    for key in ("x-client-ip", "x-cluster-client-ip"):
-        value = header_map.get(key, "").strip()
-        if value:
-            candidates.append(value)
-
-    for candidate in candidates:
-        # Ignore malformed values and internal/private proxy addresses.
-        if is_public_ip(candidate):
-            return candidate
-
-    return "Unavailable"
-
-
 def approximate_ip_location(ip):
-    # IP geolocation is approximate network location, not GPS or a home address.
-    if not is_public_ip(ip):
-        return ("Unavailable", "Unavailable", "Unavailable",
-                "Client public IP not provided by hosting proxy")
+    # IP geolocation gives an approximate network location, not GPS or a home address.
+    if not ip or ip == "Unavailable" or ip.startswith(("127.", "10.", "192.168.", "172.16.")):
+        return ("Unavailable", "Unavailable", "Unavailable", "IP lookup unavailable")
     try:
         url = "https://ipwho.is/" + urllib.parse.quote(ip, safe="")
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "VoiceGuardAI/1.1", "Accept": "application/json"}
-        )
-        with urllib.request.urlopen(req, timeout=8) as response:
+        req = urllib.request.Request(url, headers={"User-Agent": "VoiceGuardAI/1.0"})
+        with urllib.request.urlopen(req, timeout=3) as response:
             data = json.loads(response.read().decode("utf-8"))
         if data.get("success"):
-            return (
-                data.get("city") or "Unavailable",
-                data.get("region") or "Unavailable",
-                data.get("country") or "Unavailable",
-                "Approximate IP location"
-            )
-        return ("Unavailable", "Unavailable", "Unavailable",
-                "IP geolocation provider could not locate this IP")
+            return (data.get("city") or "Unavailable", data.get("region") or "Unavailable", data.get("country") or "Unavailable", "Approximate IP location")
     except Exception:
-        return ("Unavailable", "Unavailable", "Unavailable",
-                "IP geolocation lookup failed")
-
+        pass
+    return ("Unavailable", "Unavailable", "Unavailable", "IP lookup unavailable")
 
 def log_event(user_id,email,event):
     try:
         headers = st.context.headers
-        ip = get_client_ip(headers)
-        header_map = {str(k).lower(): str(v) for k, v in headers.items()}
-        ua = header_map.get("user-agent", "Unavailable")
+        forwarded = headers.get("X-Forwarded-For", "")
+        ip = forwarded.split(",")[0].strip() if forwarded else headers.get("X-Real-IP", "Unavailable")
+        ua = headers.get("User-Agent", "Unavailable")
     except Exception:
         ip, ua = "Unavailable", "Unavailable"
-
     device_type, brand, os_name, browser = parse_device(ua)
-    if event in ("LOGIN_SUCCESS_OTP", "ADMIN_LOGIN_SUCCESS"):
-        city, region, country, location_source = approximate_ip_location(ip)
-    else:
-        city, region, country, location_source = (
-            "Unavailable", "Unavailable", "Unavailable", "Not looked up"
-        )
-
+    city, region, country, location_source = approximate_ip_location(ip) if event in ("LOGIN_SUCCESS_OTP", "ADMIN_LOGIN_SUCCESS") else ("Unavailable", "Unavailable", "Unavailable", "Not looked up")
     with db() as c:
         c.execute("""INSERT INTO login_events(user_id,email,event,ip,user_agent,created_at,device_type,device_brand,os_name,browser,city,region,country,location_source)
                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                   (user_id,email,event,ip,ua,now(),device_type,brand,os_name,browser,city,region,country,location_source))
+
+def reverse_geocode_coordinates(latitude, longitude):
+    """Resolve consented GPS coordinates to locality using OpenStreetMap Nominatim."""
+    try:
+        query = urllib.parse.urlencode({
+            "format": "jsonv2", "lat": latitude, "lon": longitude,
+            "zoom": 10, "addressdetails": 1
+        })
+        req = urllib.request.Request(
+            "https://nominatim.openstreetmap.org/reverse?" + query,
+            headers={"User-Agent": "VoiceGuardAI/1.0 (location lookup)"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        address = data.get("address", {})
+        city = (address.get("city") or address.get("town") or address.get("village")
+                or address.get("municipality") or address.get("county") or "Unavailable")
+        region = address.get("state") or address.get("state_district") or "Unavailable"
+        country = address.get("country") or "Unavailable"
+        return city, region, country
+    except Exception:
+        return "Unavailable", "Unavailable", "Unavailable"
+
+
+def save_consent_gps_location(user):
+    """Request browser GPS only after explicit opt-in."""
+    try:
+        from streamlit_geolocation import streamlit_geolocation
+    except Exception:
+        st.error("GPS component is not installed. Deploy the updated requirements.txt and restart the app.")
+        return
+
+    st.caption("Your browser will ask for location permission. Coordinates are saved only if you allow access.")
+    location = streamlit_geolocation()
+    if not isinstance(location, dict):
+        return
+
+    latitude, longitude = location.get("latitude"), location.get("longitude")
+    accuracy = location.get("accuracy")
+    if latitude is None or longitude is None:
+        st.info("Location not received. Allow location access in your browser and try again.")
+        return
+    try:
+        latitude, longitude = float(latitude), float(longitude)
+        accuracy = float(accuracy) if accuracy is not None else None
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            raise ValueError()
+    except (TypeError, ValueError):
+        st.error("Browser returned invalid GPS coordinates.")
+        return
+
+    fingerprint = (round(latitude, 5), round(longitude, 5), round(accuracy or 0, 1))
+    if st.session_state.get("gps_saved_fingerprint") == fingerprint:
+        st.success("Your GPS location has already been saved for this session.")
+        return
+
+    city, region, country = reverse_geocode_coordinates(latitude, longitude)
+    with db() as c:
+        c.execute("""INSERT INTO login_events
+            (user_id,email,event,ip,user_agent,created_at,device_type,device_brand,
+             os_name,browser,city,region,country,location_source,latitude,longitude,accuracy_m)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (user["id"], user["email"], "GPS_LOCATION_SHARED", "Unavailable",
+             "Browser GPS permission granted", now(), "Unavailable", "Unavailable",
+             "Unavailable", "Unavailable", city, region, country,
+             "User-consented browser GPS", latitude, longitude, accuracy))
+    st.session_state["gps_saved_fingerprint"] = fingerprint
+    st.success(f"Location saved: {city}, {region}, {country}")
+    if accuracy:
+        st.caption(f"Browser-reported GPS accuracy: approximately {round(accuracy)} metres")
 
 
 def current_user():
@@ -319,7 +331,7 @@ def make_pdf(result):
 
 def auth_ui():
     st.markdown('<div class="hero"><div class="kicker">Audio authenticity screening platform</div><h1>🛡️ VoiceGuard AI</h1><p>AI voice-clone and deepfake audio screening workspace.</p></div>',unsafe_allow_html=True)
-    st.info("🔒 Email OTP verification is required for every login. For security, successful logins record browser/device details and an approximate city based on IP address. This is not GPS; device brand/model may not be identifiable by the browser.")
+    st.info("🔒 Email OTP verification is required for every login. For security, successful logins record browser/device details and an approximate city based on IP address. IP city is approximate, not GPS. Optional GPS sharing is available in Account settings and requires browser permission; device brand/model may not be identifiable by the browser.")
     tabs=st.tabs(["Login","Create account","Forgot password"])
     with tabs[0]:
         with st.form("login_form"):
@@ -561,6 +573,19 @@ def user_app(user):
         if st.button("Save security settings"):
             with db() as c: c.execute("UPDATE users SET two_fa=? WHERE id=?",(int(enabled),user["id"]))
             st.success("Settings saved."); st.rerun()
+        st.markdown("### 📍 Optional location sharing")
+        st.caption("GPS is optional. If you agree, your browser asks for permission and the app stores coordinates plus an approximate city/state/country in the admin security log. If you decline, no GPS coordinates are stored.")
+        gps_consent = st.checkbox(
+            "I agree to share my device location with VoiceGuard AI for login security.",
+            key="gps_location_consent"
+        )
+        if st.button("Share my current location", disabled=not gps_consent, use_container_width=True):
+            st.session_state["request_gps_location"] = True
+        if st.session_state.get("request_gps_location") and gps_consent:
+            save_consent_gps_location(user)
+        elif not gps_consent:
+            st.session_state.pop("request_gps_location", None)
+
         with st.form("profile_form"):
             name=st.text_input("Update name",value=user["name"]); phone=st.text_input("Update contact",value=user["phone"] or "")
             if st.form_submit_button("Update profile"):
@@ -581,7 +606,7 @@ def admin_app(admin):
         st.title("Admin overview")
         cols=st.columns(4)
         for col,label,val in zip(cols,["Users","Blocked accounts","Login events","Analyses"],[users,blocked,logs,analyses]): col.metric(label,val)
-        st.info("Login location is an approximate IP-based city, not GPS. If the hosting proxy supplies only a private/internal IP (for example 10.x.x.x), the real client IP and city cannot be determined server-side. Device brand/model may also be hidden by the browser. Passwords are never displayed; only salted password hashes are stored.")
+        st.info("Administrators can view account/contact details and security audit metadata. Passwords are never displayed; only salted password hashes are stored.")
         st.subheader("Latest login activity")
         with db() as c: latest=c.execute("SELECT email,event,device_type,device_brand,os_name,browser,city,region,country,ip,location_source,created_at FROM login_events ORDER BY id DESC LIMIT 10").fetchall()
         st.dataframe(pd.DataFrame([dict(r) for r in latest]),use_container_width=True,hide_index=True)
@@ -599,11 +624,17 @@ def admin_app(admin):
             st.success("Action applied (administrator accounts are protected)."); st.rerun()
     elif page=="Login activity":
         st.title("Login and security activity")
-        with db() as c: rows=c.execute("SELECT id,user_id,email,event,device_type,device_brand,os_name,browser,city,region,country,location_source,ip,user_agent,created_at FROM login_events ORDER BY id DESC LIMIT 1000").fetchall()
+        with db() as c: rows=c.execute("SELECT id,user_id,email,event,device_type,device_brand,os_name,browser,city,region,country,location_source,latitude,longitude,accuracy_m,ip,user_agent,created_at FROM login_events ORDER BY id DESC LIMIT 1000").fetchall()
         audit=pd.DataFrame([dict(r) for r in rows])
         if not audit.empty:
             search=st.text_input("Search by email or event")
             if search: audit=audit[audit.astype(str).apply(lambda col: col.str.contains(search,case=False,na=False)).any(axis=1)]
+            if {"latitude", "longitude"}.issubset(audit.columns):
+                audit["map_link"] = audit.apply(
+                    lambda row: f"https://www.google.com/maps?q={row['latitude']},{row['longitude']}"
+                    if pd.notna(row["latitude"]) and pd.notna(row["longitude"]) else "",
+                    axis=1
+                )
             st.dataframe(audit,use_container_width=True,hide_index=True)
             st.download_button("⬇️ Download audit CSV",audit.to_csv(index=False),"voiceguard_login_activity.csv","text/csv")
         else: st.info("No login activity recorded yet.")
