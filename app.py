@@ -1,4 +1,4 @@
-import os, io, json, time, hmac, hashlib, secrets, sqlite3, smtplib, mimetypes, uuid, re, urllib.request, urllib.parse
+import os, io, json, time, hmac, hashlib, secrets, sqlite3, smtplib, mimetypes, uuid
 from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,16 +24,41 @@ st.set_page_config(page_title=APP_NAME, page_icon="🛡️", layout="wide")
 
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
-.stApp{background:radial-gradient(ellipse at 15% 0%,#153252 0%,#0a1323 44%,#080f1b 100%);color:#eaf2ff}
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap');
+.stApp {
+  background: radial-gradient(ellipse at 50% -15%, #173d55 0%, #0a1422 48%, #070d17 100%);
+  color:#edf5ff;
+}
 html,body,[class*="css"]{font-family:'DM Sans',sans-serif}
-h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;color:#f4f8ff!important}
-.block-container{max-width:1500px;padding-top:1.4rem;padding-bottom:3rem}
+h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;color:#f5f9ff!important}
+.block-container{max-width:1250px;padding-top:2rem;padding-bottom:3rem}
 section[data-testid="stSidebar"]{background:#0b1627}
-.hero,.card{border:1px solid rgba(66,217,232,.25);border-radius:18px;padding:22px;background:linear-gradient(120deg,rgba(20,54,82,.92),rgba(16,29,49,.92));margin-bottom:18px}
+.auth-shell{max-width:520px;margin:2rem auto 1rem;padding:30px 34px 26px;
+ background:rgba(12,25,42,.94);border:1px solid rgba(75,207,224,.25);
+ border-radius:24px;box-shadow:0 24px 80px rgba(0,0,0,.38)}
+.brand-mark{width:72px;height:72px;border-radius:22px;margin:0 auto 14px;
+ display:flex;align-items:center;justify-content:center;font-size:38px;
+ background:linear-gradient(145deg,#13b7c6,#08718d);
+ box-shadow:0 10px 32px rgba(19,183,198,.25)}
+.auth-title{text-align:center;font-family:'Space Grotesk',sans-serif;font-size:2rem;
+ font-weight:700;color:#f7fbff;margin:0}
+.auth-subtitle{text-align:center;color:#9eb3c9;margin:7px 0 22px;font-size:.94rem}
+.auth-note{text-align:center;color:#7f9ab4;font-size:.82rem;margin-top:18px}
+div[data-testid="stTabs"] button[role="tab"]{font-weight:700;color:#9fb5ca}
+div[data-testid="stTabs"] button[aria-selected="true"]{color:#4bd9e7!important}
+div[data-testid="stTabs"] [data-baseweb="tab-highlight"]{background:#25c4d2}
+div.stButton>button,div.stFormSubmitButton>button{
+ background:linear-gradient(90deg,#087f91,#13a7ad);color:white;border:0;
+ border-radius:12px;font-weight:700;min-height:44px}
+div.stButton>button:hover,div.stFormSubmitButton>button:hover{border:1px solid #51dce8;color:white}
+div[data-testid="stTextInput"] input{background:#101f32;color:#f4f8ff;border:1px solid #29445e;border-radius:10px}
+.stTextInput label{color:#d9e7f5}
+.hero,.card{border:1px solid rgba(66,217,232,.25);border-radius:18px;padding:22px;
+ background:linear-gradient(120deg,rgba(20,54,82,.92),rgba(16,29,49,.92));margin-bottom:18px}
 .kicker{color:#42d9e8;font-weight:700;letter-spacing:1.6px;text-transform:uppercase;font-size:.75rem}
-.metric{background:#13243a;border:1px solid #29415c;border-radius:14px;padding:16px}.stDataFrame{border:1px solid #29415c;border-radius:12px}.stDownloadButton button{border-radius:10px}
-div.stButton>button{background:linear-gradient(90deg,#087f91,#13a7ad);color:white;border:0;border-radius:10px;font-weight:700}
+.metric{background:#13243a;border:1px solid #29415c;border-radius:14px;padding:16px}
+.stDataFrame{border:1px solid #29415c;border-radius:12px}
+.stDownloadButton button{border-radius:10px}
 </style>
 """, unsafe_allow_html=True)
 
@@ -66,15 +91,6 @@ def init_db():
           created_at TEXT NOT NULL
         );
         """)
-        # Safe migration for databases created by earlier VoiceGuard versions.
-        existing_cols = {r[1] for r in c.execute("PRAGMA table_info(login_events)").fetchall()}
-        for col in ("device_type", "device_brand", "os_name", "browser", "city", "region", "country", "location_source"):
-            if col not in existing_cols:
-                c.execute(f"ALTER TABLE login_events ADD COLUMN {col} TEXT DEFAULT 'Unavailable'")
-        # GPS fields are stored only after the user explicitly opts in.
-        for col in ("latitude", "longitude", "accuracy_m"):
-            if col not in existing_cols:
-                c.execute(f"ALTER TABLE login_events ADD COLUMN {col} REAL")
         # Admin is provisioned from environment only; no hard-coded default password.
         admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
         admin_password = os.getenv("ADMIN_PASSWORD", "")
@@ -161,31 +177,6 @@ def verify_otp(email,purpose,code):
         c.execute("UPDATE otp_codes SET attempts=attempts+1 WHERE id=?", (row["id"],))
         return False
 
-def parse_device(user_agent):
-    ua = user_agent or ""
-    low = ua.lower()
-    device_type = "Mobile" if any(x in low for x in ("mobile", "iphone", "android")) else ("Tablet" if "ipad" in low or "tablet" in low else "Desktop")
-    os_name = "iOS" if "iphone" in low or "ipad" in low else ("Android" if "android" in low else ("Windows" if "windows" in low else ("macOS" if "macintosh" in low or "mac os" in low else ("Linux" if "linux" in low else "Unknown"))))
-    browser = "Edge" if "edg/" in low else ("Chrome" if "chrome/" in low and "edg/" not in low else ("Firefox" if "firefox/" in low else ("Safari" if "safari/" in low and "chrome/" not in low else "Unknown")))
-    brands = [("Samsung", ("samsung", "sm-")), ("Apple", ("iphone", "ipad", "macintosh")), ("Google", ("pixel",)), ("Xiaomi", ("xiaomi", "redmi", "poco")), ("OnePlus", ("oneplus",)), ("Oppo", ("oppo",)), ("Vivo", ("vivo",)), ("Motorola", ("motorola", "moto")), ("Realme", ("realme",))]
-    brand = next((name for name, keys in brands if any(k in low for k in keys)), "Not identifiable from browser")
-    return device_type, brand, os_name, browser
-
-def approximate_ip_location(ip):
-    # IP geolocation gives an approximate network location, not GPS or a home address.
-    if not ip or ip == "Unavailable" or ip.startswith(("127.", "10.", "192.168.", "172.16.")):
-        return ("Unavailable", "Unavailable", "Unavailable", "IP lookup unavailable")
-    try:
-        url = "https://ipwho.is/" + urllib.parse.quote(ip, safe="")
-        req = urllib.request.Request(url, headers={"User-Agent": "VoiceGuardAI/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        if data.get("success"):
-            return (data.get("city") or "Unavailable", data.get("region") or "Unavailable", data.get("country") or "Unavailable", "Approximate IP location")
-    except Exception:
-        pass
-    return ("Unavailable", "Unavailable", "Unavailable", "IP lookup unavailable")
-
 def log_event(user_id,email,event):
     try:
         headers = st.context.headers
@@ -194,83 +185,8 @@ def log_event(user_id,email,event):
         ua = headers.get("User-Agent", "Unavailable")
     except Exception:
         ip, ua = "Unavailable", "Unavailable"
-    device_type, brand, os_name, browser = parse_device(ua)
-    city, region, country, location_source = approximate_ip_location(ip) if event in ("LOGIN_SUCCESS_OTP", "ADMIN_LOGIN_SUCCESS") else ("Unavailable", "Unavailable", "Unavailable", "Not looked up")
     with db() as c:
-        c.execute("""INSERT INTO login_events(user_id,email,event,ip,user_agent,created_at,device_type,device_brand,os_name,browser,city,region,country,location_source)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                  (user_id,email,event,ip,ua,now(),device_type,brand,os_name,browser,city,region,country,location_source))
-
-def reverse_geocode_coordinates(latitude, longitude):
-    """Resolve consented GPS coordinates to locality using OpenStreetMap Nominatim."""
-    try:
-        query = urllib.parse.urlencode({
-            "format": "jsonv2", "lat": latitude, "lon": longitude,
-            "zoom": 10, "addressdetails": 1
-        })
-        req = urllib.request.Request(
-            "https://nominatim.openstreetmap.org/reverse?" + query,
-            headers={"User-Agent": "VoiceGuardAI/1.0 (location lookup)"}
-        )
-        with urllib.request.urlopen(req, timeout=8) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        address = data.get("address", {})
-        city = (address.get("city") or address.get("town") or address.get("village")
-                or address.get("municipality") or address.get("county") or "Unavailable")
-        region = address.get("state") or address.get("state_district") or "Unavailable"
-        country = address.get("country") or "Unavailable"
-        return city, region, country
-    except Exception:
-        return "Unavailable", "Unavailable", "Unavailable"
-
-
-def save_consent_gps_location(user):
-    """Request browser GPS only after explicit opt-in."""
-    try:
-        from streamlit_geolocation import streamlit_geolocation
-    except Exception:
-        st.error("GPS component is not installed. Deploy the updated requirements.txt and restart the app.")
-        return
-
-    st.caption("Your browser will ask for location permission. Coordinates are saved only if you allow access.")
-    location = streamlit_geolocation()
-    if not isinstance(location, dict):
-        return
-
-    latitude, longitude = location.get("latitude"), location.get("longitude")
-    accuracy = location.get("accuracy")
-    if latitude is None or longitude is None:
-        st.info("Location not received. Allow location access in your browser and try again.")
-        return
-    try:
-        latitude, longitude = float(latitude), float(longitude)
-        accuracy = float(accuracy) if accuracy is not None else None
-        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
-            raise ValueError()
-    except (TypeError, ValueError):
-        st.error("Browser returned invalid GPS coordinates.")
-        return
-
-    fingerprint = (round(latitude, 5), round(longitude, 5), round(accuracy or 0, 1))
-    if st.session_state.get("gps_saved_fingerprint") == fingerprint:
-        st.success("Your GPS location has already been saved for this session.")
-        return
-
-    city, region, country = reverse_geocode_coordinates(latitude, longitude)
-    with db() as c:
-        c.execute("""INSERT INTO login_events
-            (user_id,email,event,ip,user_agent,created_at,device_type,device_brand,
-             os_name,browser,city,region,country,location_source,latitude,longitude,accuracy_m)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (user["id"], user["email"], "GPS_LOCATION_SHARED", "Unavailable",
-             "Browser GPS permission granted", now(), "Unavailable", "Unavailable",
-             "Unavailable", "Unavailable", city, region, country,
-             "User-consented browser GPS", latitude, longitude, accuracy))
-    st.session_state["gps_saved_fingerprint"] = fingerprint
-    st.success(f"Location saved: {city}, {region}, {country}")
-    if accuracy:
-        st.caption(f"Browser-reported GPS accuracy: approximately {round(accuracy)} metres")
-
+        c.execute("INSERT INTO login_events(user_id,email,event,ip,user_agent,created_at) VALUES(?,?,?,?,?,?)",(user_id,email,event,ip,ua,now()))
 
 def current_user():
     if "user_id" not in st.session_state: return None
@@ -330,14 +246,21 @@ def make_pdf(result):
     return b.getvalue()
 
 def auth_ui():
-    st.markdown('<div class="hero"><div class="kicker">Audio authenticity screening platform</div><h1>🛡️ VoiceGuard AI</h1><p>AI voice-clone and deepfake audio screening workspace.</p></div>',unsafe_allow_html=True)
-    st.info("🔒 Email OTP verification is required for every login. For security, successful logins record browser/device details and an approximate city based on IP address. IP city is approximate, not GPS. Optional GPS sharing is available in Account settings and requires browser permission; device brand/model may not be identifiable by the browser.")
-    tabs=st.tabs(["Login","Create account","Forgot password"])
+    # Branded welcome / sign-in screen inspired by familiar social-app layouts.
+    st.markdown("""
+      <div class="auth-shell">
+        <div class="brand-mark">🛡️</div>
+        <div class="auth-title">VoiceGuard AI</div>
+        <div class="auth-subtitle">Your secure space for AI voice authenticity checks</div>
+      </div>
+    """, unsafe_allow_html=True)
+    st.markdown("<div style='text-align:center;color:#a9bfd3;margin-bottom:12px'>Welcome back · Sign in to continue</div>", unsafe_allow_html=True)
+    tabs=st.tabs(["Log in","Create account","Forgot password"])
     with tabs[0]:
         with st.form("login_form"):
             email=st.text_input("Gmail / Email").strip().lower()
             password=st.text_input("Password",type="password")
-            submit=st.form_submit_button("Login",use_container_width=True)
+            submit=st.form_submit_button("Log in",use_container_width=True)
         if submit:
             with db() as c: user=c.execute("SELECT * FROM users WHERE email=?",(email,)).fetchone()
             if not user or not verify_password(password,user["password_hash"]):
@@ -357,7 +280,7 @@ def auth_ui():
             otp=st.text_input("6-digit email code",key="login_otp")
             login_col,resend_login_col=st.columns(2)
             with login_col:
-                verify_login=st.button("Verify and login",use_container_width=True)
+                verify_login=st.button("Continue securely",use_container_width=True)
             with resend_login_col:
                 resend_login=st.button("Resend login OTP",use_container_width=True)
             if verify_login:
@@ -383,7 +306,7 @@ def auth_ui():
             name=st.text_input("Full name"); email=st.text_input("Email address").strip().lower()
             phone=st.text_input("Contact number (optional)")
             pw=st.text_input("Password",type="password"); confirm=st.text_input("Confirm password",type="password")
-            create=st.form_submit_button("Create account & send OTP",use_container_width=True)
+            create=st.form_submit_button("Create account",use_container_width=True)
         if create:
             if not name.strip() or "@" not in email: st.error("Enter a valid name and email.")
             elif len(pw)<10 or not any(x.isdigit() for x in pw) or not any(x.isalpha() for x in pw): st.error("Use at least 10 characters with letters and numbers.")
@@ -444,7 +367,7 @@ def auth_ui():
                 else: st.error(msg)
     with tabs[2]:
         email=st.text_input("Account email",key="reset_email_input").strip().lower()
-        if st.button("Send password reset OTP"):
+        if st.button("Send reset code",use_container_width=True):
             with db() as c:
                 user=c.execute("SELECT id,verified,is_blocked FROM users WHERE email=?",(email,)).fetchone()
             if not email or "@" not in email:
@@ -573,19 +496,6 @@ def user_app(user):
         if st.button("Save security settings"):
             with db() as c: c.execute("UPDATE users SET two_fa=? WHERE id=?",(int(enabled),user["id"]))
             st.success("Settings saved."); st.rerun()
-        st.markdown("### 📍 Optional location sharing")
-        st.caption("GPS is optional. If you agree, your browser asks for permission and the app stores coordinates plus an approximate city/state/country in the admin security log. If you decline, no GPS coordinates are stored.")
-        gps_consent = st.checkbox(
-            "I agree to share my device location with VoiceGuard AI for login security.",
-            key="gps_location_consent"
-        )
-        if st.button("Share my current location", disabled=not gps_consent, use_container_width=True):
-            st.session_state["request_gps_location"] = True
-        if st.session_state.get("request_gps_location") and gps_consent:
-            save_consent_gps_location(user)
-        elif not gps_consent:
-            st.session_state.pop("request_gps_location", None)
-
         with st.form("profile_form"):
             name=st.text_input("Update name",value=user["name"]); phone=st.text_input("Update contact",value=user["phone"] or "")
             if st.form_submit_button("Update profile"):
@@ -608,7 +518,7 @@ def admin_app(admin):
         for col,label,val in zip(cols,["Users","Blocked accounts","Login events","Analyses"],[users,blocked,logs,analyses]): col.metric(label,val)
         st.info("Administrators can view account/contact details and security audit metadata. Passwords are never displayed; only salted password hashes are stored.")
         st.subheader("Latest login activity")
-        with db() as c: latest=c.execute("SELECT email,event,device_type,device_brand,os_name,browser,city,region,country,ip,location_source,created_at FROM login_events ORDER BY id DESC LIMIT 10").fetchall()
+        with db() as c: latest=c.execute("SELECT email,event,ip,user_agent,created_at FROM login_events ORDER BY id DESC LIMIT 10").fetchall()
         st.dataframe(pd.DataFrame([dict(r) for r in latest]),use_container_width=True,hide_index=True)
     elif page=="Users":
         st.title("User management")
@@ -624,17 +534,11 @@ def admin_app(admin):
             st.success("Action applied (administrator accounts are protected)."); st.rerun()
     elif page=="Login activity":
         st.title("Login and security activity")
-        with db() as c: rows=c.execute("SELECT id,user_id,email,event,device_type,device_brand,os_name,browser,city,region,country,location_source,latitude,longitude,accuracy_m,ip,user_agent,created_at FROM login_events ORDER BY id DESC LIMIT 1000").fetchall()
+        with db() as c: rows=c.execute("SELECT id,user_id,email,event,ip,user_agent,created_at FROM login_events ORDER BY id DESC LIMIT 1000").fetchall()
         audit=pd.DataFrame([dict(r) for r in rows])
         if not audit.empty:
             search=st.text_input("Search by email or event")
             if search: audit=audit[audit.astype(str).apply(lambda col: col.str.contains(search,case=False,na=False)).any(axis=1)]
-            if {"latitude", "longitude"}.issubset(audit.columns):
-                audit["map_link"] = audit.apply(
-                    lambda row: f"https://www.google.com/maps?q={row['latitude']},{row['longitude']}"
-                    if pd.notna(row["latitude"]) and pd.notna(row["longitude"]) else "",
-                    axis=1
-                )
             st.dataframe(audit,use_container_width=True,hide_index=True)
             st.download_button("⬇️ Download audit CSV",audit.to_csv(index=False),"voiceguard_login_activity.csv","text/csv")
         else: st.info("No login activity recorded yet.")
