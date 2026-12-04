@@ -24,16 +24,41 @@ st.set_page_config(page_title=APP_NAME, page_icon="🛡️", layout="wide")
 
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
-.stApp{background:radial-gradient(ellipse at 15% 0%,#153252 0%,#0a1323 44%,#080f1b 100%);color:#eaf2ff}
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap');
+.stApp {
+  background: radial-gradient(ellipse at 50% -15%, #173d55 0%, #0a1422 48%, #070d17 100%);
+  color:#edf5ff;
+}
 html,body,[class*="css"]{font-family:'DM Sans',sans-serif}
-h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;color:#f4f8ff!important}
-.block-container{max-width:1500px;padding-top:1.4rem;padding-bottom:3rem}
+h1,h2,h3{font-family:'Space Grotesk',sans-serif!important;color:#f5f9ff!important}
+.block-container{max-width:1250px;padding-top:2rem;padding-bottom:3rem}
 section[data-testid="stSidebar"]{background:#0b1627}
-.hero,.card{border:1px solid rgba(66,217,232,.25);border-radius:18px;padding:22px;background:linear-gradient(120deg,rgba(20,54,82,.92),rgba(16,29,49,.92));margin-bottom:18px}
+.auth-shell{max-width:520px;margin:2rem auto 1rem;padding:30px 34px 26px;
+ background:rgba(12,25,42,.94);border:1px solid rgba(75,207,224,.25);
+ border-radius:24px;box-shadow:0 24px 80px rgba(0,0,0,.38)}
+.brand-mark{width:72px;height:72px;border-radius:22px;margin:0 auto 14px;
+ display:flex;align-items:center;justify-content:center;font-size:38px;
+ background:linear-gradient(145deg,#13b7c6,#08718d);
+ box-shadow:0 10px 32px rgba(19,183,198,.25)}
+.auth-title{text-align:center;font-family:'Space Grotesk',sans-serif;font-size:2rem;
+ font-weight:700;color:#f7fbff;margin:0}
+.auth-subtitle{text-align:center;color:#9eb3c9;margin:7px 0 22px;font-size:.94rem}
+.auth-note{text-align:center;color:#7f9ab4;font-size:.82rem;margin-top:18px}
+div[data-testid="stTabs"] button[role="tab"]{font-weight:700;color:#9fb5ca}
+div[data-testid="stTabs"] button[aria-selected="true"]{color:#4bd9e7!important}
+div[data-testid="stTabs"] [data-baseweb="tab-highlight"]{background:#25c4d2}
+div.stButton>button,div.stFormSubmitButton>button{
+ background:linear-gradient(90deg,#087f91,#13a7ad);color:white;border:0;
+ border-radius:12px;font-weight:700;min-height:44px}
+div.stButton>button:hover,div.stFormSubmitButton>button:hover{border:1px solid #51dce8;color:white}
+div[data-testid="stTextInput"] input{background:#101f32;color:#f4f8ff;border:1px solid #29445e;border-radius:10px}
+.stTextInput label{color:#d9e7f5}
+.hero,.card{border:1px solid rgba(66,217,232,.25);border-radius:18px;padding:22px;
+ background:linear-gradient(120deg,rgba(20,54,82,.92),rgba(16,29,49,.92));margin-bottom:18px}
 .kicker{color:#42d9e8;font-weight:700;letter-spacing:1.6px;text-transform:uppercase;font-size:.75rem}
-.metric{background:#13243a;border:1px solid #29415c;border-radius:14px;padding:16px}.stDataFrame{border:1px solid #29415c;border-radius:12px}.stDownloadButton button{border-radius:10px}
-div.stButton>button{background:linear-gradient(90deg,#087f91,#13a7ad);color:white;border:0;border-radius:10px;font-weight:700}
+.metric{background:#13243a;border:1px solid #29415c;border-radius:14px;padding:16px}
+.stDataFrame{border:1px solid #29415c;border-radius:12px}
+.stDownloadButton button{border-radius:10px}
 </style>
 """, unsafe_allow_html=True)
 
@@ -221,14 +246,21 @@ def make_pdf(result):
     return b.getvalue()
 
 def auth_ui():
-    st.markdown('<div class="hero"><div class="kicker">Audio authenticity screening platform</div><h1>🛡️ VoiceGuard AI</h1><p>AI voice-clone and deepfake audio screening workspace.</p></div>',unsafe_allow_html=True)
-    st.info("🔒 Email OTP verification is required for every login. New accounts must verify their email before accessing VoiceGuard.")
-    tabs=st.tabs(["Login","Create account","Forgot password"])
+    # Branded welcome / sign-in screen inspired by familiar social-app layouts.
+    st.markdown("""
+      <div class="auth-shell">
+        <div class="brand-mark">🛡️</div>
+        <div class="auth-title">VoiceGuard AI</div>
+        <div class="auth-subtitle">Your secure space for AI voice authenticity checks</div>
+      </div>
+    """, unsafe_allow_html=True)
+    st.markdown("<div style='text-align:center;color:#a9bfd3;margin-bottom:12px'>Welcome back · Sign in to continue</div>", unsafe_allow_html=True)
+    tabs=st.tabs(["Log in","Create account","Forgot password"])
     with tabs[0]:
         with st.form("login_form"):
             email=st.text_input("Gmail / Email").strip().lower()
             password=st.text_input("Password",type="password")
-            submit=st.form_submit_button("Login",use_container_width=True)
+            submit=st.form_submit_button("Log in",use_container_width=True)
         if submit:
             with db() as c: user=c.execute("SELECT * FROM users WHERE email=?",(email,)).fetchone()
             if not user or not verify_password(password,user["password_hash"]):
@@ -248,7 +280,7 @@ def auth_ui():
             otp=st.text_input("6-digit email code",key="login_otp")
             login_col,resend_login_col=st.columns(2)
             with login_col:
-                verify_login=st.button("Verify and login",use_container_width=True)
+                verify_login=st.button("Continue securely",use_container_width=True)
             with resend_login_col:
                 resend_login=st.button("Resend login OTP",use_container_width=True)
             if verify_login:
@@ -274,7 +306,7 @@ def auth_ui():
             name=st.text_input("Full name"); email=st.text_input("Email address").strip().lower()
             phone=st.text_input("Contact number (optional)")
             pw=st.text_input("Password",type="password"); confirm=st.text_input("Confirm password",type="password")
-            create=st.form_submit_button("Create account & send OTP",use_container_width=True)
+            create=st.form_submit_button("Create account",use_container_width=True)
         if create:
             if not name.strip() or "@" not in email: st.error("Enter a valid name and email.")
             elif len(pw)<10 or not any(x.isdigit() for x in pw) or not any(x.isalpha() for x in pw): st.error("Use at least 10 characters with letters and numbers.")
@@ -335,7 +367,7 @@ def auth_ui():
                 else: st.error(msg)
     with tabs[2]:
         email=st.text_input("Account email",key="reset_email_input").strip().lower()
-        if st.button("Send password reset OTP"):
+        if st.button("Send reset code",use_container_width=True):
             with db() as c:
                 user=c.execute("SELECT id,verified,is_blocked FROM users WHERE email=?",(email,)).fetchone()
             if not email or "@" not in email:
