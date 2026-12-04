@@ -1,4 +1,4 @@
-import os, io, json, time, hmac, hashlib, secrets, sqlite3, smtplib, mimetypes, uuid, re, urllib.request, urllib.parse
+import os, io, json, time, hmac, hashlib, secrets, sqlite3, smtplib, mimetypes, uuid, re, urllib.request, urllib.parse, ipaddress
 from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -167,35 +167,98 @@ def parse_device(user_agent):
     brand = next((name for name, keys in brands if any(k in low for k in keys)), "Not identifiable from browser")
     return device_type, brand, os_name, browser
 
+def is_public_ip(value):
+    """Return True only for globally routable IP addresses."""
+    try:
+        parsed = ipaddress.ip_address(str(value).strip())
+        return parsed.is_global
+    except Exception:
+        return False
+
+
+def get_client_ip(headers):
+    """
+    Read client IP from common reverse-proxy headers.
+    Private/internal proxy addresses are deliberately rejected: they cannot
+    provide a reliable city-level geolocation.
+    """
+    header_map = {str(k).lower(): str(v) for k, v in headers.items()}
+    candidates = []
+
+    # Prefer headers that explicitly identify the originating client.
+    for key in ("cf-connecting-ip", "true-client-ip", "x-real-ip"):
+        value = header_map.get(key, "").strip()
+        if value:
+            candidates.append(value)
+
+    # X-Forwarded-For is normally: client, proxy1, proxy2.
+    forwarded = header_map.get("x-forwarded-for", "")
+    if forwarded:
+        candidates.extend(part.strip() for part in forwarded.split(","))
+
+    # Some hosting proxies expose this alternate header.
+    for key in ("x-client-ip", "x-cluster-client-ip"):
+        value = header_map.get(key, "").strip()
+        if value:
+            candidates.append(value)
+
+    for candidate in candidates:
+        # Ignore malformed values and internal/private proxy addresses.
+        if is_public_ip(candidate):
+            return candidate
+
+    return "Unavailable"
+
+
 def approximate_ip_location(ip):
-    # IP geolocation gives an approximate network location, not GPS or a home address.
-    if not ip or ip == "Unavailable" or ip.startswith(("127.", "10.", "192.168.", "172.16.")):
-        return ("Unavailable", "Unavailable", "Unavailable", "IP lookup unavailable")
+    # IP geolocation is approximate network location, not GPS or a home address.
+    if not is_public_ip(ip):
+        return ("Unavailable", "Unavailable", "Unavailable",
+                "Client public IP not provided by hosting proxy")
     try:
         url = "https://ipwho.is/" + urllib.parse.quote(ip, safe="")
-        req = urllib.request.Request(url, headers={"User-Agent": "VoiceGuardAI/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as response:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "VoiceGuardAI/1.1", "Accept": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as response:
             data = json.loads(response.read().decode("utf-8"))
         if data.get("success"):
-            return (data.get("city") or "Unavailable", data.get("region") or "Unavailable", data.get("country") or "Unavailable", "Approximate IP location")
+            return (
+                data.get("city") or "Unavailable",
+                data.get("region") or "Unavailable",
+                data.get("country") or "Unavailable",
+                "Approximate IP location"
+            )
+        return ("Unavailable", "Unavailable", "Unavailable",
+                "IP geolocation provider could not locate this IP")
     except Exception:
-        pass
-    return ("Unavailable", "Unavailable", "Unavailable", "IP lookup unavailable")
+        return ("Unavailable", "Unavailable", "Unavailable",
+                "IP geolocation lookup failed")
+
 
 def log_event(user_id,email,event):
     try:
         headers = st.context.headers
-        forwarded = headers.get("X-Forwarded-For", "")
-        ip = forwarded.split(",")[0].strip() if forwarded else headers.get("X-Real-IP", "Unavailable")
-        ua = headers.get("User-Agent", "Unavailable")
+        ip = get_client_ip(headers)
+        header_map = {str(k).lower(): str(v) for k, v in headers.items()}
+        ua = header_map.get("user-agent", "Unavailable")
     except Exception:
         ip, ua = "Unavailable", "Unavailable"
+
     device_type, brand, os_name, browser = parse_device(ua)
-    city, region, country, location_source = approximate_ip_location(ip) if event in ("LOGIN_SUCCESS_OTP", "ADMIN_LOGIN_SUCCESS") else ("Unavailable", "Unavailable", "Unavailable", "Not looked up")
+    if event in ("LOGIN_SUCCESS_OTP", "ADMIN_LOGIN_SUCCESS"):
+        city, region, country, location_source = approximate_ip_location(ip)
+    else:
+        city, region, country, location_source = (
+            "Unavailable", "Unavailable", "Unavailable", "Not looked up"
+        )
+
     with db() as c:
         c.execute("""INSERT INTO login_events(user_id,email,event,ip,user_agent,created_at,device_type,device_brand,os_name,browser,city,region,country,location_source)
                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                   (user_id,email,event,ip,ua,now(),device_type,brand,os_name,browser,city,region,country,location_source))
+
 
 def current_user():
     if "user_id" not in st.session_state: return None
@@ -518,7 +581,7 @@ def admin_app(admin):
         st.title("Admin overview")
         cols=st.columns(4)
         for col,label,val in zip(cols,["Users","Blocked accounts","Login events","Analyses"],[users,blocked,logs,analyses]): col.metric(label,val)
-        st.info("Administrators can view account/contact details and security audit metadata. Passwords are never displayed; only salted password hashes are stored.")
+        st.info("Login location is an approximate IP-based city, not GPS. If the hosting proxy supplies only a private/internal IP (for example 10.x.x.x), the real client IP and city cannot be determined server-side. Device brand/model may also be hidden by the browser. Passwords are never displayed; only salted password hashes are stored.")
         st.subheader("Latest login activity")
         with db() as c: latest=c.execute("SELECT email,event,device_type,device_brand,os_name,browser,city,region,country,ip,location_source,created_at FROM login_events ORDER BY id DESC LIMIT 10").fetchall()
         st.dataframe(pd.DataFrame([dict(r) for r in latest]),use_container_width=True,hide_index=True)
