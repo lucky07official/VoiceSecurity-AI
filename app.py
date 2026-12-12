@@ -3,6 +3,11 @@ from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
 
+try:
+    import phonenumbers
+except ImportError:
+    phonenumbers = None
+
 from dotenv import load_dotenv
 load_dotenv()
 import streamlit as st
@@ -64,6 +69,30 @@ def init_db():
           id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, filename TEXT, prediction TEXT,
           real_score REAL, fake_score REAL, metrics_json TEXT, sha256 TEXT,
           created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS caller_directory(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          phone TEXT NOT NULL,
+          caller_name TEXT NOT NULL,
+          category TEXT DEFAULT 'Personal',
+          created_at TEXT NOT NULL,
+          UNIQUE(user_id, phone)
+        );
+        CREATE TABLE IF NOT EXISTS spam_reports(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          phone TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(user_id, phone)
+        );
+        CREATE TABLE IF NOT EXISTS caller_blocks(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          phone TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(user_id, phone)
         );
         """)
         # Admin is provisioned from environment only; no hard-coded default password.
@@ -162,6 +191,168 @@ def log_event(user_id,email,event):
         ip, ua = "Unavailable", "Unavailable"
     with db() as c:
         c.execute("INSERT INTO login_events(user_id,email,event,ip,user_agent,created_at) VALUES(?,?,?,?,?,?)",(user_id,email,event,ip,ua,now()))
+
+def normalize_phone(raw_phone, default_region="IN"):
+    """Return an E.164 phone number or raise ValueError for invalid input."""
+    raw_phone = (raw_phone or "").strip()
+    if not raw_phone:
+        raise ValueError("Enter a phone number.")
+    if phonenumbers:
+        try:
+            parsed = phonenumbers.parse(raw_phone, default_region)
+            if not phonenumbers.is_valid_number(parsed):
+                raise ValueError("This does not look like a valid phone number.")
+            return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        except phonenumbers.NumberParseException as exc:
+            raise ValueError("Enter a valid phone number, including country code if needed.") from exc
+
+    # Basic fallback for E.164-style numbers if phonenumbers is unavailable.
+    digits = "".join(ch for ch in raw_phone if ch.isdigit())
+    if raw_phone.startswith("+") and 8 <= len(digits) <= 15:
+        return "+" + digits
+    if default_region == "IN" and len(digits) == 10:
+        return "+91" + digits
+    if default_region == "IN" and len(digits) == 12 and digits.startswith("91"):
+        return "+" + digits
+    raise ValueError("Could not validate this number. Install the 'phonenumbers' package and try again.")
+
+def caller_guard_ui(user):
+    st.markdown(
+        '<div class="hero"><div class="kicker">Caller identification · Community spam signals</div>'
+        '<h1>📞 Caller ID & Spam Guard</h1>'
+        '<p>Look up numbers, save your own caller labels, report suspected spam and manage your personal block list.</p></div>',
+        unsafe_allow_html=True
+    )
+    st.warning(
+        "This is a community/personal caller directory, not Truecaller’s private database. "
+        "A number not found here is simply unknown. Reports are user-submitted and may be inaccurate."
+    )
+
+    lookup_tab, save_tab, report_tab, block_tab = st.tabs(
+        ["🔎 Identify a number", "➕ Save caller", "🚩 Report spam", "⛔ Block list"]
+    )
+
+    with lookup_tab:
+        with st.form("caller_lookup_form"):
+            raw = st.text_input("Phone number", placeholder="+91 98765 43210")
+            lookup = st.form_submit_button("Check number", use_container_width=True)
+        if lookup:
+            try:
+                phone = normalize_phone(raw)
+                with db() as c:
+                    personal = c.execute(
+                        "SELECT caller_name, category FROM caller_directory WHERE user_id=? AND phone=?",
+                        (user["id"], phone)
+                    ).fetchone()
+                    reports = c.execute(
+                        "SELECT reason, COUNT(*) AS reports FROM spam_reports WHERE phone=? GROUP BY reason ORDER BY reports DESC",
+                        (phone,)
+                    ).fetchall()
+                    report_count = c.execute(
+                        "SELECT COUNT(*) FROM spam_reports WHERE phone=?", (phone,)
+                    ).fetchone()[0]
+                    blocked = c.execute(
+                        "SELECT 1 FROM caller_blocks WHERE user_id=? AND phone=?",
+                        (user["id"], phone)
+                    ).fetchone()
+                st.markdown(f"### {phone}")
+                a, b, d = st.columns(3)
+                a.metric("Your caller label", personal["caller_name"] if personal else "Unknown")
+                b.metric("Community spam reports", report_count)
+                d.metric("Your block list", "Blocked" if blocked else "Not blocked")
+                if personal:
+                    st.caption(f"Your saved category: {personal['category']}")
+                if report_count:
+                    st.error("⚠️ Community reports exist for this number. Treat this as a warning, not proof of fraud.")
+                    st.dataframe(pd.DataFrame([dict(r) for r in reports]), use_container_width=True, hide_index=True)
+                else:
+                    st.success("No community spam reports are recorded in this VoiceGuard database.")
+                st.caption("Caller ID is not identity verification. Caller ID can be spoofed.")
+            except ValueError as exc:
+                st.error(str(exc))
+
+    with save_tab:
+        with st.form("caller_save_form"):
+            raw = st.text_input("Phone number to save", placeholder="+91 98765 43210")
+            name = st.text_input("Caller name / label")
+            category = st.selectbox("Category", ["Personal", "Work", "Business", "Service", "Other"])
+            save = st.form_submit_button("Save to my directory", use_container_width=True)
+        if save:
+            try:
+                phone = normalize_phone(raw)
+                if not name.strip():
+                    st.error("Enter a caller name or label.")
+                else:
+                    with db() as c:
+                        c.execute(
+                            """INSERT INTO caller_directory(user_id,phone,caller_name,category,created_at)
+                               VALUES(?,?,?,?,?)
+                               ON CONFLICT(user_id,phone) DO UPDATE SET
+                               caller_name=excluded.caller_name, category=excluded.category""",
+                            (user["id"], phone, name.strip()[:80], category, now())
+                        )
+                    st.success("Saved in your private caller directory.")
+            except ValueError as exc:
+                st.error(str(exc))
+        with db() as c:
+            own_rows = c.execute(
+                "SELECT phone,caller_name,category,created_at FROM caller_directory WHERE user_id=? ORDER BY caller_name",
+                (user["id"],)
+            ).fetchall()
+        if own_rows:
+            st.subheader("My saved callers")
+            st.dataframe(pd.DataFrame([dict(r) for r in own_rows]), use_container_width=True, hide_index=True)
+
+    with report_tab:
+        with st.form("spam_report_form"):
+            raw = st.text_input("Number to report", placeholder="+91 98765 43210")
+            reason = st.selectbox(
+                "Report reason",
+                ["Telemarketing", "Robocall", "Suspected scam", "Harassment", "Phishing / OTP fraud", "Other"]
+            )
+            report = st.form_submit_button("Submit spam report", use_container_width=True)
+        if report:
+            try:
+                phone = normalize_phone(raw)
+                with db() as c:
+                    c.execute(
+                        """INSERT INTO spam_reports(user_id,phone,reason,created_at) VALUES(?,?,?,?)
+                           ON CONFLICT(user_id,phone) DO UPDATE SET reason=excluded.reason, created_at=excluded.created_at""",
+                        (user["id"], phone, reason, now())
+                    )
+                st.success("Report saved. It contributes one report from your account to the community signal.")
+            except ValueError as exc:
+                st.error(str(exc))
+        st.caption("Do not submit false reports. Reports are associated with your account to reduce duplicate voting.")
+
+    with block_tab:
+        with st.form("caller_block_form"):
+            raw = st.text_input("Number to block", placeholder="+91 98765 43210")
+            add_block = st.form_submit_button("Add to my block list", use_container_width=True)
+        if add_block:
+            try:
+                phone = normalize_phone(raw)
+                with db() as c:
+                    c.execute(
+                        "INSERT OR IGNORE INTO caller_blocks(user_id,phone,created_at) VALUES(?,?,?)",
+                        (user["id"], phone, now())
+                    )
+                st.success("Added to your VoiceGuard block list.")
+            except ValueError as exc:
+                st.error(str(exc))
+        with db() as c:
+            blocked_rows = c.execute(
+                "SELECT phone,created_at FROM caller_blocks WHERE user_id=? ORDER BY created_at DESC",
+                (user["id"],)
+            ).fetchall()
+        if blocked_rows:
+            st.dataframe(pd.DataFrame([dict(r) for r in blocked_rows]), use_container_width=True, hide_index=True)
+            remove_phone = st.selectbox("Choose a number to unblock", [""] + [r["phone"] for r in blocked_rows])
+            if remove_phone and st.button("Remove from my block list"):
+                with db() as c:
+                    c.execute("DELETE FROM caller_blocks WHERE user_id=? AND phone=?", (user["id"], remove_phone))
+                st.success("Number removed from your block list.")
+                st.rerun()
 
 def current_user():
     if "user_id" not in st.session_state: return None
@@ -382,10 +573,12 @@ def user_app(user):
     with st.sidebar:
         st.markdown("## 🛡️ VoiceGuard AI"); st.caption(f"Signed in: {user['name']}")
         st.caption("Audio screening workspace · Secure session")
-        page=st.radio("Navigation",["Dashboard","Analyze audio","History","Account settings"])
+        page=st.radio("Navigation",["Dashboard","Caller ID & Spam Guard","Analyze audio","History","Account settings"])
         if st.button("Secure logout",use_container_width=True):
             log_event(user["id"],user["email"],"LOGOUT"); st.session_state.clear(); st.rerun()
-    if page=="Dashboard":
+    if page=="Caller ID & Spam Guard":
+        caller_guard_ui(user)
+    elif page=="Dashboard":
         st.markdown(f"## Welcome, {user['name']}")
         with db() as c:
             total=c.execute("SELECT COUNT(*) n FROM analyses WHERE user_id=?",(user["id"],)).fetchone()["n"]
