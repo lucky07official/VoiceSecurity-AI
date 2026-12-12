@@ -118,19 +118,96 @@ def verify_password(password, stored):
     except Exception:
         return False
 
+def config_value(*names, default=""):
+    """Read Streamlit Cloud Secrets first, then environment variables."""
+    for name in names:
+        try:
+            value = st.secrets.get(name)
+            if value not in (None, ""):
+                return str(value).strip()
+        except Exception:
+            pass
+        value = os.getenv(name)
+        if value not in (None, ""):
+            return str(value).strip()
+    return default
+
+
+def config_bool(value, default=False):
+    if value is None or str(value).strip() == "":
+        return default
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
 def send_email(to, subject, body):
-    host=os.getenv("SMTP_HOST"); port=int(os.getenv("SMTP_PORT","587"))
-    username=os.getenv("SMTP_USERNAME"); password=os.getenv("SMTP_PASSWORD")
-    sender=os.getenv("SMTP_FROM", username or "")
-    if not all([host, username, password, sender]):
-        return False, "Email is not configured. Add SMTP settings in the .env file."
-    msg=EmailMessage(); msg["Subject"]=subject; msg["From"]=sender; msg["To"]=to; msg.set_content(body)
+    # Gmail: port 587 + STARTTLS, or port 465 + implicit SSL.
+    host = config_value("SMTP_HOST", "SMTP_SERVER", default="smtp.gmail.com")
     try:
-        with smtplib.SMTP(host, port, timeout=20) as server:
-            server.starttls(); server.login(username,password); server.send_message(msg)
-        return True, "Email sent."
-    except Exception as e:
-        return False, f"Email delivery failed: {e}"
+        port = int(config_value("SMTP_PORT", default="587"))
+    except ValueError:
+        return False, "SMTP_PORT must be 587 (STARTTLS) or 465 (SSL)."
+    username = config_value("SMTP_USERNAME", "SMTP_EMAIL")
+    password = config_value("SMTP_PASSWORD", "SMTP_APP_PASSWORD")
+    sender = config_value("SMTP_FROM", default=username)
+    use_ssl = config_bool(config_value("SMTP_USE_SSL"), default=(port == 465))
+    use_starttls = config_bool(config_value("SMTP_STARTTLS"), default=(not use_ssl))
+    try:
+        timeout = int(config_value("SMTP_TIMEOUT", default="25"))
+    except ValueError:
+        timeout = 25
+
+    if not all([host, username, password, sender]):
+        return False, (
+            "Email settings are missing. Add SMTP_HOST, SMTP_PORT, "
+            "SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM in Streamlit Secrets."
+        )
+    if use_ssl and use_starttls:
+        return False, "Choose either SMTP_USE_SSL=true or SMTP_STARTTLS=true, not both."
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = to
+    msg.set_content(body)
+
+    # Retry once for short-lived disconnects; never downgrade to unencrypted SMTP.
+    for attempt in range(2):
+        try:
+            if use_ssl:
+                with smtplib.SMTP_SSL(host, port, timeout=timeout) as server:
+                    server.ehlo()
+                    server.login(username, password)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(host, port, timeout=timeout) as server:
+                    server.ehlo()
+                    if use_starttls:
+                        server.starttls()
+                        server.ehlo()
+                    server.login(username, password)
+                    server.send_message(msg)
+            return True, "Email sent."
+        except (smtplib.SMTPServerDisconnected, TimeoutError, OSError) as exc:
+            if attempt == 0:
+                time.sleep(1)
+                continue
+            detail = str(exc)[:180] or exc.__class__.__name__
+            return False, (
+                f"SMTP connection failed ({detail}). Check host/port and TLS settings. "
+                "If this persists on Streamlit Cloud, the host may block outbound SMTP; "
+                "use an email API provider such as Resend or SendGrid."
+            )
+        except smtplib.SMTPAuthenticationError:
+            return False, (
+                "SMTP authentication failed. For Gmail, enable 2-Step Verification "
+                "and use a 16-character Google App Password, not your normal Gmail password."
+            )
+        except smtplib.SMTPException as exc:
+            detail = str(exc)[:180] or exc.__class__.__name__
+            return False, f"SMTP server rejected the email: {detail}"
+        except Exception as exc:
+            return False, f"Email delivery failed ({exc.__class__.__name__}). Check SMTP configuration."
+    return False, "Email delivery failed after retry."
 
 def issue_otp(email, purpose):
     with db() as c:
@@ -138,11 +215,11 @@ def issue_otp(email, purpose):
         if recent and time.time()-recent["created_at"] < 60:
             return False, "Please wait 60 seconds before requesting another code."
         code=f"{secrets.randbelow(1000000):06d}"
-        digest=hashlib.sha256((code+os.getenv("OTP_SECRET","change-this-secret")).encode()).hexdigest()
+        digest=hashlib.sha256((code+config_value("OTP_SECRET", default="change-this-secret")).encode()).hexdigest()
         c.execute("DELETE FROM otp_codes WHERE email=? AND purpose=?", (email,purpose))
         c.execute("INSERT INTO otp_codes(email,purpose,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)",
                   (email,purpose,digest,time.time()+600,time.time()))
-    support_email = os.getenv("SUPPORT_EMAIL", os.getenv("SMTP_USERNAME", ""))
+    support_email = config_value("SUPPORT_EMAIL", "SMTP_USERNAME", "SMTP_EMAIL")
     email_body = f"""Hello,
 
 Your VoiceGuard AI {purpose.replace("_", " ").title()} OTP is: {code}
@@ -174,7 +251,7 @@ def verify_otp(email,purpose,code):
         row=c.execute("SELECT * FROM otp_codes WHERE email=? AND purpose=? ORDER BY id DESC LIMIT 1",(email,purpose)).fetchone()
         if not row or row["expires_at"] < time.time() or row["attempts"] >= 5:
             return False
-        digest=hashlib.sha256((code+os.getenv("OTP_SECRET","change-this-secret")).encode()).hexdigest()
+        digest=hashlib.sha256((code+config_value("OTP_SECRET", default="change-this-secret")).encode()).hexdigest()
         if hmac.compare_digest(digest,row["code_hash"]):
             c.execute("DELETE FROM otp_codes WHERE email=? AND purpose=?", (email,purpose))
             return True
@@ -478,7 +555,7 @@ def auth_ui():
                     st.error("This email is already registered. Please log in or use Forgot password.")
                 elif existing and existing["is_blocked"]:
                     st.error("This account is blocked. Please contact the administrator.")
-                elif not all(os.getenv(k) for k in ["SMTP_HOST","SMTP_USERNAME","SMTP_PASSWORD"]):
+                elif not all(config_value(k) for k in ["SMTP_USERNAME", "SMTP_PASSWORD"]):
                     st.error("Email OTP is not configured. Add SMTP settings in Streamlit Secrets.")
                 else:
                     if not existing:
@@ -709,7 +786,8 @@ def admin_app(admin):
         st.dataframe(pd.DataFrame([dict(r) for r in rows]),use_container_width=True,hide_index=True)
 
 init_db()
-if len(os.getenv("OTP_SECRET", "")) < 32 or os.getenv("OTP_SECRET", "").startswith("change-this"):
+otp_secret_setting = config_value("OTP_SECRET", default="change-this-secret")
+if len(otp_secret_setting) < 32 or otp_secret_setting.startswith("change-this"):
     st.caption("Security setup: configure a unique OTP_SECRET (32+ characters) in Streamlit Secrets before production use.")
 user=current_user()
 if not user:
